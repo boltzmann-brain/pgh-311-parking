@@ -93,10 +93,18 @@ Then open **http://127.0.0.1:8311** in your browser:
 ./report_parking.py "414 Grant St" "Vehicle blocking the sidewalk" --browser --dry-run
 ```
 
-### Managing Presets & Default Contact Info from the CLI
+### Managing Presets, Default Contact Info, & Missed-Pickup Defaults
 
-Spot presets are stored in [`presets.json`](./presets.json), while your personal contact profile (Step 4 of 5) is automatically saved to **`presets.local.json`** (which is gitignored so your name, email, and phone number are never committed to Git).
+Spot presets are stored in [`presets.json`](./presets.json), while personal presets, your contact profile (Step 4 of 5), and optional `missed_pickup_defaults` live in **`presets.local.json`** (gitignored so your address, name, email, and phone number are never committed to Git). `presets.local.json` is automatically merged on top of `presets.json`.
 *(Note: On PGH 311, if you provide an email or phone number, a Last Name is required by the form—if you don't specify `--last-name`, the script automatically fills `"Resident"`).*
+
+For missed-pickup reports, field precedence is **CLI flags > preset > `missed_pickup_defaults` > built-in defaults**. You can set any missed-pickup defaults in `presets.local.json` (e.g. `pickup_type`, `pickup_day`, `container_types`, `bins_over_35_gal`, `additional_info`, `location_details`) and override any field on a single run:
+
+```bash
+# Override pickup type or note on a saved missed-pickup preset
+./report_parking.py --preset home-trash --pickup-type Refuse
+./report_parking.py --preset home-trash --additional-info "Bins left out since 7am"
+```
 
 ```bash
 # List saved presets and default contact profile
@@ -141,7 +149,7 @@ By default the script fetches the PGH 311 portal bootstrap, extracts the current
 1. `fetchAddress` resolves the typed address to Pittsburgh's canonical `address_string`, latitude/longitude, street ID, and ZIP.
 2. `getgeolayers` validates the selected location against the city GIS layers.
 3. `getFileUploadData` discovers the current upload endpoint and credential dynamically, then uploads optional attachments and passes their public URLs as `media_url`.
-4. `createServiceRequest` submits the completed `ILGLPARK` state and returns the confirmation details.
+4. `createServiceRequest` submits the completed `ILGLPARK` or `MSSDPICKUP` state and returns the confirmation details.
 
 This avoids loading the ArcGIS JavaScript API, map iframe, and map tiles. These backend calls are undocumented and can change if Pittsburgh updates the portal; use `--browser` or the Web UI's **Browser fallback** checkbox if direct mode stops working. `--dry-run` exercises address/GIS/upload/payload construction but never calls `createServiceRequest`.
 
@@ -150,7 +158,7 @@ This avoids loading the ArcGIS JavaScript API, map iframe, and map tiles. These 
 ```text
 positional arguments:
   address               Street address or intersection in Pittsburgh (or omit when using --preset / --serve).
-  description           Short description of the illegal parking issue.
+  description           Short description (required for parking and bulk missed pick up; optional additional info for refuse/recycling/yard debris).
 
 options:
   -h, --help            Show help message and exit.

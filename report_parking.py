@@ -73,18 +73,23 @@ _SUBMIT_LOCK = threading.Lock()
 
 def _read_raw_config(path: Path) -> dict[str, Any]:
     if not path.is_file():
-        return {"contact": {}, "presets": {}}
+        return {"contact": {}, "presets": {}, "missed_pickup_defaults": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
-            return {"contact": {}, "presets": {}}
+            return {"contact": {}, "presets": {}, "missed_pickup_defaults": {}}
         return {
             "contact": data.get("contact") if isinstance(data.get("contact"), dict) else {},
             "presets": data.get("presets") if isinstance(data.get("presets"), dict) else {},
+            "missed_pickup_defaults": (
+                data.get("missed_pickup_defaults")
+                if isinstance(data.get("missed_pickup_defaults"), dict)
+                else {}
+            ),
         }
     except Exception as exc:
         print(f"Warning: could not read config from {path}: {exc}", file=sys.stderr)
-        return {"contact": {}, "presets": {}}
+        return {"contact": {}, "presets": {}, "missed_pickup_defaults": {}}
 
 
 def get_local_presets_path(path: Path = DEFAULT_PRESETS_PATH) -> Path:
@@ -96,7 +101,11 @@ def get_local_presets_path(path: Path = DEFAULT_PRESETS_PATH) -> Path:
 def load_config(path: Path = DEFAULT_PRESETS_PATH) -> dict[str, Any]:
     base = _read_raw_config(path)
     local_path = get_local_presets_path(path)
-    local = _read_raw_config(local_path) if local_path != path else {"contact": {}, "presets": {}}
+    local = (
+        _read_raw_config(local_path)
+        if local_path != path
+        else {"contact": {}, "presets": {}, "missed_pickup_defaults": {}}
+    )
 
     merged_contact: dict[str, Any] = {}
     for k in ("first_name", "last_name", "email", "phone"):
@@ -107,9 +116,16 @@ def load_config(path: Path = DEFAULT_PRESETS_PATH) -> dict[str, Any]:
 
     merged_presets = dict(base["presets"])
     merged_presets.update(local["presets"])
+
+    merged_missed_defaults = dict(base["missed_pickup_defaults"])
+    for k, v in local["missed_pickup_defaults"].items():
+        if v is not None:
+            merged_missed_defaults[k] = v
+
     return {
         "contact": merged_contact,
         "presets": merged_presets,
+        "missed_pickup_defaults": merged_missed_defaults,
     }
 
 
@@ -123,6 +139,8 @@ def save_contact_config(contact: dict[str, Any], path: Path = DEFAULT_PRESETS_PA
         "email": contact.get("email") or None,
         "phone": contact.get("phone") or None,
     }
+    if not local["missed_pickup_defaults"]:
+        local.pop("missed_pickup_defaults", None)
     local_path.write_text(json.dumps(local, indent=2) + "\n", encoding="utf-8")
     return local_path
 
@@ -130,7 +148,7 @@ def save_contact_config(contact: dict[str, Any], path: Path = DEFAULT_PRESETS_PA
 def save_presets_config(presets: dict[str, Any], path: Path = DEFAULT_PRESETS_PATH) -> None:
     """Save spot presets to presets.json while keeping presets.json contact fields redacted."""
     base = _read_raw_config(path)
-    out = {
+    out: dict[str, Any] = {
         "contact": {
             "first_name": base["contact"].get("first_name") or None,
             "last_name": base["contact"].get("last_name") or None,
@@ -139,6 +157,8 @@ def save_presets_config(presets: dict[str, Any], path: Path = DEFAULT_PRESETS_PA
         },
         "presets": presets or {},
     }
+    if base["missed_pickup_defaults"]:
+        out["missed_pickup_defaults"] = base["missed_pickup_defaults"]
     path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
 
 
@@ -2375,15 +2395,27 @@ async function readSelectedPhoto() {
   });
 }
 
+let missedDefaultsApplied = false;
+
 async function loadState() {
   const res = await fetch('/api/presets');
   const data = await res.json();
   presets = data.presets || {};
   contact = data.contact || {};
+  const mdef = data.missed_pickup_defaults || {};
   document.getElementById('cFirstName').value = contact.first_name || '';
   document.getElementById('cLastName').value = contact.last_name || '';
   document.getElementById('cEmail').value = contact.email || '';
   document.getElementById('cPhone').value = contact.phone || '';
+  if (!missedDefaultsApplied && Object.keys(mdef).length > 0) {
+    if (mdef.pickup_type) mPickupTypeEl.value = mdef.pickup_type;
+    if (mdef.pickup_day) document.getElementById('mPickupDay').value = mdef.pickup_day;
+    if (mdef.container_types) setSelectedContainers(mdef.container_types);
+    if (mdef.bins_over_35_gal) document.getElementById('mBinsOver35').value = mdef.bins_over_35_gal;
+    if (mdef.additional_info) document.getElementById('mAdditionalInfo').value = mdef.additional_info;
+    updateFormVisibility();
+    missedDefaultsApplied = true;
+  }
   renderPresets();
 }
 
@@ -2863,22 +2895,23 @@ def run_web_server(
                         "verbose": True,
                     }
                     if service == SERVICE_MISSED_PICKUP:
+                        mdef = full_cfg.get("missed_pickup_defaults") or {}
                         missed_kwargs = {
                             "address": cfg["address"],
                             "description": cfg.get("description"),
                             "photo_paths": photo_paths,
-                            "pickup_type": cfg.get("pickup_type") or "Refuse",
-                            "pickup_day": cfg.get("pickup_day"),
-                            "container_types": cfg.get("container_types"),
-                            "bins_over_35_gal": cfg.get("bins_over_35_gal") or "No",
-                            "bulk_on_pickup_day": cfg.get("bulk_on_pickup_day") or "Yes",
-                            "bulk_item_count": cfg.get("bulk_item_count") or "1",
-                            "bulk_description": cfg.get("bulk_description"),
-                            "yard_special_pickup": cfg.get("yard_special_pickup") or "No",
-                            "yard_bagged_or_bundled": cfg.get("yard_bagged_or_bundled") or "Yes",
-                            "yard_bag_count": str(cfg.get("yard_bag_count") or "1"),
-                            "additional_info": cfg.get("additional_info"),
-                            "location_details": cfg.get("location_details"),
+                            "pickup_type": cfg.get("pickup_type") or mdef.get("pickup_type") or "Refuse",
+                            "pickup_day": cfg.get("pickup_day") or mdef.get("pickup_day"),
+                            "container_types": cfg.get("container_types") or mdef.get("container_types"),
+                            "bins_over_35_gal": cfg.get("bins_over_35_gal") or mdef.get("bins_over_35_gal") or "No",
+                            "bulk_on_pickup_day": cfg.get("bulk_on_pickup_day") or mdef.get("bulk_on_pickup_day") or "Yes",
+                            "bulk_item_count": cfg.get("bulk_item_count") or mdef.get("bulk_item_count") or "1",
+                            "bulk_description": cfg.get("bulk_description") or mdef.get("bulk_description"),
+                            "yard_special_pickup": cfg.get("yard_special_pickup") or mdef.get("yard_special_pickup") or "No",
+                            "yard_bagged_or_bundled": cfg.get("yard_bagged_or_bundled") or mdef.get("yard_bagged_or_bundled") or "Yes",
+                            "yard_bag_count": str(cfg.get("yard_bag_count") or mdef.get("yard_bag_count") or "1"),
+                            "additional_info": cfg.get("additional_info") or mdef.get("additional_info"),
+                            "location_details": cfg.get("location_details") or mdef.get("location_details"),
                             **common_contact,
                         }
                         if data.get("use_browser"):
@@ -3339,44 +3372,88 @@ def main(argv: list[str] | None = None) -> int:
     vehicle = args.vehicle or preset_cfg.get("vehicle") or "N/A"
     duration = args.duration or preset_cfg.get("duration") or "N/A"
 
-    pickup_type = args.pickup_type or preset_cfg.get("pickup_type") or "Refuse"
-    pickup_day = args.pickup_day if args.pickup_day is not None else preset_cfg.get("pickup_day")
+    missed_defaults = full_cfg.get("missed_pickup_defaults") or {}
+    pickup_type = (
+        args.pickup_type
+        or preset_cfg.get("pickup_type")
+        or missed_defaults.get("pickup_type")
+        or "Refuse"
+    )
+    pickup_day = (
+        args.pickup_day
+        if args.pickup_day is not None
+        else (preset_cfg.get("pickup_day") or missed_defaults.get("pickup_day"))
+    )
     container_types = (
-        args.containers if args.containers is not None else preset_cfg.get("container_types")
+        args.containers
+        if args.containers is not None
+        else (preset_cfg.get("container_types") or missed_defaults.get("container_types"))
     )
     bins_over_35_gal = (
-        args.bins_over_35 or preset_cfg.get("bins_over_35_gal") or "No"
+        args.bins_over_35
+        or preset_cfg.get("bins_over_35_gal")
+        or missed_defaults.get("bins_over_35_gal")
+        or "No"
     )
     bulk_on_pickup_day = (
-        args.bulk_on_pickup_day or preset_cfg.get("bulk_on_pickup_day") or "Yes"
+        args.bulk_on_pickup_day
+        or preset_cfg.get("bulk_on_pickup_day")
+        or missed_defaults.get("bulk_on_pickup_day")
+        or "Yes"
     )
     bulk_item_count = (
-        args.bulk_item_count or preset_cfg.get("bulk_item_count") or "1"
+        args.bulk_item_count
+        or preset_cfg.get("bulk_item_count")
+        or missed_defaults.get("bulk_item_count")
+        or "1"
     )
     bulk_description = (
         args.bulk_description
         if args.bulk_description is not None
-        else preset_cfg.get("bulk_description")
+        else (preset_cfg.get("bulk_description") or missed_defaults.get("bulk_description"))
     )
     yard_special_pickup = (
-        args.yard_special or preset_cfg.get("yard_special_pickup") or "No"
+        args.yard_special
+        or preset_cfg.get("yard_special_pickup")
+        or missed_defaults.get("yard_special_pickup")
+        or "No"
     )
     yard_bagged_or_bundled = (
-        args.yard_bagged or preset_cfg.get("yard_bagged_or_bundled") or "Yes"
+        args.yard_bagged
+        or preset_cfg.get("yard_bagged_or_bundled")
+        or missed_defaults.get("yard_bagged_or_bundled")
+        or "Yes"
     )
     yard_bag_count = (
-        args.yard_bag_count or preset_cfg.get("yard_bag_count") or "1"
+        args.yard_bag_count
+        or preset_cfg.get("yard_bag_count")
+        or missed_defaults.get("yard_bag_count")
+        or "1"
     )
 
     additional_info = (
         args.additional_info
         if args.additional_info is not None
-        else preset_cfg.get("additional_info")
+        else (
+            preset_cfg.get("additional_info")
+            or (
+                missed_defaults.get("additional_info")
+                if service == SERVICE_MISSED_PICKUP
+                else None
+            )
+        )
     )
     location_details = (
         args.location_details
         if args.location_details is not None
-        else preset_cfg.get("location_details")
+        else (
+            preset_cfg.get("location_details")
+            or (
+                missed_defaults.get("location_details")
+                if service == SERVICE_MISSED_PICKUP
+                else None
+            )
+        )
     )
 
     if args.anonymous:
