@@ -6,7 +6,8 @@
 # ]
 # ///
 """
-Automated CLI and Local Web UI to report illegal parking to Pittsburgh 311:
+Automated CLI and Local Web UI to report illegal parking and missed trash/recycling
+pickups to Pittsburgh 311:
 https://pittsburghpa.my.site.com/311/s/
 """
 
@@ -27,11 +28,13 @@ import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlencode, urlparse
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
@@ -41,10 +44,26 @@ VF_PAGE_URL = f"{BASE_URL}/311/Incap311CZ__esriMapVF"
 AURA_URL = f"{BASE_URL}/311/s/sfsites/aura"
 APEX_REMOTE_URL = f"{BASE_URL}/311/apexremote"
 SERVICE_CODE = "ILGLPARK"
+MISSED_PICKUP_SERVICE_CODE = "MSSDPICKUP"
+SERVICE_PARKING = "parking"
+SERVICE_MISSED_PICKUP = "missed-pickup"
+MISSED_PICKUP_TYPES = (
+    "Refuse",
+    "Recycling",
+    "Bulk",
+    "Yard Debris/Grass/Leaves",
+)
+PICKUP_DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Not Sure")
+CONTAINER_TYPES = ("Bins", "Bags", "Loose")
+YES_NO_UNSURE = ("Yes", "No", "Unsure")
+YES_NO = ("Yes", "No")
+BULK_ITEM_COUNTS = ("1", "2", "More than 2")
+YARD_SPECIAL_OPTIONS = ("Yes - Spring", "Yes - Fall", "No")
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
 )
+PITTSBURGH_TZ = ZoneInfo("America/New_York")
 DEFAULT_CHROME_MAC = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 DEFAULT_PRESETS_PATH = Path(__file__).resolve().parent / "presets.json"
 DEFAULT_LOCAL_PRESETS_PATH = Path(__file__).resolve().parent / "presets.local.json"
@@ -182,6 +201,21 @@ def select_radio_question(page: Page, data_code: str, option_value: str) -> None
     radio.click()
 
 
+def select_dropdown_question(page: Page, data_code: str, option_value: str) -> None:
+    """Select an option from a single-value dropdown question."""
+    sel = page.locator(f'div[data-code="{data_code}"] select').first
+    sel.wait_for(state="visible", timeout=10000)
+    sel.select_option(option_value)
+
+
+def select_multivalue_question(page: Page, data_code: str, option_values: list[str]) -> None:
+    """Select one or more options in a multivaluelist checkbox question."""
+    container = page.locator(f'div[data-code="{data_code}"]').first
+    container.wait_for(state="visible", timeout=10000)
+    for val in option_values:
+        container.get_by_text(val, exact=True).first.click()
+
+
 def normalize_phone_digits(phone: str) -> str:
     """Extract 10-digit US phone number for the PGH 311 phone input."""
     digits = re.sub(r"\D", "", phone)
@@ -196,6 +230,176 @@ def normalize_phone_digits(phone: str) -> str:
 
 def format_phone_for_311(digits: str) -> str:
     return f"+1 ({digits[0:3]}) {digits[3:6]}-{digits[6:10]}"
+
+
+def resolve_report_day_time(
+    day_of_week: str | None, time_of_day: str | None
+) -> tuple[str, str]:
+    now = datetime.now(PITTSBURGH_TZ)
+
+    def is_missing(value: str | None) -> bool:
+        return value is None or not str(value).strip() or str(value).strip().lower() == "n/a"
+
+    resolved_day = now.strftime("%A") if is_missing(day_of_week) else str(day_of_week)
+    resolved_time = (
+        now.strftime("%I:%M %p").lstrip("0")
+        if is_missing(time_of_day)
+        else str(time_of_day)
+    )
+    return resolved_day, resolved_time
+
+
+def normalize_service(service: str | None) -> str:
+    if not service:
+        return SERVICE_PARKING
+    key = str(service).strip().lower().replace("_", "-")
+    if key in {"parking", "illegal-parking", "ilglpark"}:
+        return SERVICE_PARKING
+    if key in {"missed-pickup", "missed-trash", "trash", "refuse", "mssdpickup"}:
+        return SERVICE_MISSED_PICKUP
+    raise ValueError(
+        f"Invalid service '{service}'. Valid values: {SERVICE_PARKING}, {SERVICE_MISSED_PICKUP}"
+    )
+
+
+def resolve_pickup_day(pickup_day: str | None) -> str:
+    if pickup_day is None or not str(pickup_day).strip() or str(pickup_day).strip().lower() == "n/a":
+        weekday = datetime.now(PITTSBURGH_TZ).strftime("%A")
+        return weekday if weekday in PICKUP_DAYS else "Not Sure"
+    cleaned = str(pickup_day).strip().lower()
+    for valid in PICKUP_DAYS:
+        if valid.lower() == cleaned:
+            return valid
+    raise ValueError(
+        f"Invalid pickup day '{pickup_day}'. Valid values: {', '.join(PICKUP_DAYS)}"
+    )
+
+
+def normalize_container_types(containers: list[str] | str | None) -> list[str]:
+    if containers is None:
+        return ["Bins"]
+    raw_items: list[str] = []
+    if isinstance(containers, str):
+        raw_items = [p.strip() for p in containers.split(",") if p.strip()]
+    else:
+        for item in containers:
+            raw_items.extend(p.strip() for p in str(item).split(",") if p.strip())
+    if not raw_items:
+        return ["Bins"]
+    normalized: list[str] = []
+    for item in raw_items:
+        match = next((v for v in CONTAINER_TYPES if v.lower() == item.lower()), None)
+        if not match:
+            raise ValueError(
+                f"Invalid container type '{item}'. Valid values: {', '.join(CONTAINER_TYPES)}"
+            )
+        if match not in normalized:
+            normalized.append(match)
+    return normalized
+
+
+def _validate_choice(value: str, valid: tuple[str, ...], label: str) -> str:
+    match = next((v for v in valid if v.lower() == str(value).strip().lower()), None)
+    if not match:
+        raise ValueError(f"Invalid {label} '{value}'. Valid values: {', '.join(valid)}")
+    return match
+
+
+def _build_missed_pickup_attributes(
+    pickup_type: str = "Refuse",
+    pickup_day: str | None = None,
+    container_types: list[str] | str | None = None,
+    bins_over_35_gal: str = "No",
+    bulk_on_pickup_day: str = "Yes",
+    bulk_item_count: str = "1",
+    bulk_description: str | None = None,
+    yard_special_pickup: str = "No",
+    yard_bagged_or_bundled: str = "Yes",
+    yard_bag_count: str = "1",
+    service_attributes: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    resolved_type = _validate_choice(pickup_type, MISSED_PICKUP_TYPES, "pickup type")
+    attributes: dict[str, Any] = {"01PL-MISSPUTYPE": resolved_type}
+    resolved_meta: dict[str, Any] = {"pickup_type": resolved_type}
+
+    if resolved_type == "Refuse":
+        day = resolve_pickup_day(pickup_day)
+        containers = normalize_container_types(container_types)
+        over_35 = _validate_choice(bins_over_35_gal, YES_NO_UNSURE, "bins_over_35_gal")
+        attributes["01PL-REFPICKDAY"] = day
+        attributes["01PL-REFBINBAG"] = containers
+        attributes["01PL-REFBINSIZE"] = over_35
+        resolved_meta.update(
+            {"pickup_day": day, "container_types": containers, "bins_over_35_gal": over_35}
+        )
+    elif resolved_type == "Recycling":
+        day = resolve_pickup_day(pickup_day)
+        containers = normalize_container_types(container_types)
+        over_35 = _validate_choice(bins_over_35_gal, YES_NO_UNSURE, "bins_over_35_gal")
+        attributes["01PL-RECPICKDAY"] = day
+        attributes["01PL-RECBINBAG"] = containers
+        attributes["01PL-RECBINSIZE"] = over_35
+        resolved_meta.update(
+            {"pickup_day": day, "container_types": containers, "bins_over_35_gal": over_35}
+        )
+    elif resolved_type == "Bulk":
+        on_day = _validate_choice(bulk_on_pickup_day, YES_NO, "bulk_on_pickup_day")
+        count = _validate_choice(bulk_item_count, BULK_ITEM_COUNTS, "bulk_item_count")
+        desc = (bulk_description or "").strip()
+        if not desc:
+            raise ValueError(
+                "A description of the bulk items is required for Bulk missed pick up "
+                "(pass a description or --bulk-description)."
+            )
+        attributes["01PL-BULPICKDAY"] = on_day
+        attributes["01PL-BULITEMCNT"] = count
+        attributes["01TX-BULKDESCRP"] = desc
+        resolved_meta.update(
+            {
+                "bulk_on_pickup_day": on_day,
+                "bulk_item_count": count,
+                "bulk_description": desc,
+            }
+        )
+    elif resolved_type == "Yard Debris/Grass/Leaves":
+        special = _validate_choice(yard_special_pickup, YARD_SPECIAL_OPTIONS, "yard_special_pickup")
+        day = resolve_pickup_day(pickup_day)
+        bagged = _validate_choice(yard_bagged_or_bundled, YES_NO, "yard_bagged_or_bundled")
+        bag_count = str(yard_bag_count or "1").strip() or "1"
+        attributes["01PL-YRDSPRFALL"] = special
+        attributes["01PL-YRDPICKDAY"] = day
+        attributes["01PL-YRDBAGBUN"] = bagged
+        attributes["01TX-YRDBAGCNT"] = bag_count
+        resolved_meta.update(
+            {
+                "yard_special_pickup": special,
+                "pickup_day": day,
+                "yard_bagged_or_bundled": bagged,
+                "yard_bag_count": bag_count,
+            }
+        )
+
+    if service_attributes:
+        attr_by_code = {a.get("code"): a for a in service_attributes if isinstance(a, dict)}
+        for code, val in attributes.items():
+            meta = attr_by_code.get(code)
+            if not meta or not meta.get("values"):
+                continue
+            valid_keys = [v.get("key") for v in meta["values"] if v.get("key") is not None]
+            if not valid_keys:
+                continue
+            if isinstance(val, list):
+                for item in val:
+                    if item not in valid_keys:
+                        raise ValueError(
+                            f"Invalid value '{item}' for {code}. Valid values: {', '.join(valid_keys)}"
+                        )
+            elif val not in valid_keys:
+                raise ValueError(
+                    f"Invalid value '{val}' for {code}. Valid values: {', '.join(valid_keys)}"
+                )
+
+    return attributes, resolved_meta
 
 
 def _json_compact(data: Any) -> str:
@@ -435,11 +639,11 @@ class Pgh311DirectClient:
             ],
         )
 
-    def get_service_type(self) -> dict[str, Any]:
+    def get_service_type(self, service_code: str = SERVICE_CODE) -> dict[str, Any]:
         service = self.aura_remote(
             "handleRemoteWithoutCache",
             "getServiceTypeByCode",
-            [{"serviceCode": SERVICE_CODE, "for_status": False, "language": "EN"}],
+            [{"serviceCode": service_code, "for_status": False, "language": "EN"}],
         )
         if not isinstance(service, dict):
             raise RuntimeError(f"Unexpected service configuration response: {service}")
@@ -562,7 +766,7 @@ def _metadata_value(settings: list[dict[str, Any]], name: str) -> str | None:
 def _build_direct_service_request_state(
     service_code: str,
     address_record: dict[str, Any],
-    attributes: dict[str, str],
+    attributes: dict[str, Any],
     media_urls: list[str],
     additional_info: str | None,
     location_details: str | None,
@@ -626,6 +830,7 @@ def submit_parking_report_direct(
 
     if plate_number and has_plate == "Unsure":
         has_plate = "Yes"
+    day_of_week, time_of_day = resolve_report_day_time(day_of_week, time_of_day)
 
     has_any_contact = any([first_name, last_name, email, phone])
     effective_last_name = last_name or ("Resident" if has_any_contact else None)
@@ -726,6 +931,8 @@ def submit_parking_report_direct(
             "matched_address": chosen_address,
             "description": description,
             "report_type": report_type,
+            "day_of_week": day_of_week,
+            "time_of_day": time_of_day,
             "photos_uploaded": [p.name for p in validated_photos],
             "contact": {
                 "first_name": first_name,
@@ -815,6 +1022,7 @@ def submit_parking_report(
 
     if plate_number and has_plate == "Unsure":
         has_plate = "Yes"
+    day_of_week, time_of_day = resolve_report_day_time(day_of_week, time_of_day)
 
     # PGH 311's contact step requires Last Name whenever any contact field (email/phone/first_name) is provided
     has_any_contact = any([first_name, last_name, email, phone])
@@ -1000,6 +1208,538 @@ def submit_parking_report(
                     "matched_address": chosen_address,
                     "description": description,
                     "report_type": report_type,
+                    "day_of_week": day_of_week,
+                    "time_of_day": time_of_day,
+                    "photos_uploaded": [os.path.basename(p) for p in validated_photos],
+                    "contact": {
+                        "first_name": first_name,
+                        "last_name": effective_last_name,
+                        "email": email,
+                        "phone": clean_phone,
+                    }
+                    if has_any_contact
+                    else None,
+                }
+
+                if dry_run:
+                    log("      Dry-run enabled: stopping at Review screen without submitting.")
+                    if screenshot_path:
+                        page.screenshot(path=screenshot_path, full_page=False)
+                        result["screenshot"] = screenshot_path
+                    return result
+
+                log("      Submitting service request...")
+                submit_btn.click()
+
+                outcome_locator = page.locator(
+                    "c-web-s-r-submit-summary-new, c-web-s-r-submit-error-state-new"
+                ).first
+                outcome_locator.wait_for(state="visible", timeout=30000)
+
+                error_locator = page.locator("c-web-s-r-submit-error-state-new").first
+                if error_locator.is_visible():
+                    err_text = error_locator.inner_text().strip()
+                    raise RuntimeError(f"Service request submission failed on server: {err_text}")
+
+                sr_num_locator = page.locator(
+                    "c-web-s-r-submit-summary-new .sr-number-section"
+                ).first
+                sr_num_locator.wait_for(state="visible", timeout=15000)
+                sr_number = sr_num_locator.inner_text().strip()
+
+                summary_comp = page.locator("c-web-s-r-submit-summary-new").first
+                expected_date = None
+                cal_locator = summary_comp.locator(".sr-calender .file-length").first
+                if cal_locator.count() > 0 and cal_locator.is_visible():
+                    expected_date = cal_locator.inner_text().strip()
+
+                raw_details = summary_comp.evaluate("el => el.submittedCaseDetails || null")
+
+                if screenshot_path:
+                    page.screenshot(path=screenshot_path, full_page=False)
+
+                result.update(
+                    {
+                        "status": "submitted",
+                        "service_request_id": sr_number,
+                        "expected_resolution_date": expected_date,
+                        "confirmation_text": summary_comp.inner_text().strip(),
+                    }
+                )
+                if raw_details and isinstance(raw_details, dict):
+                    result["case_details"] = {
+                        k: raw_details.get(k)
+                        for k in (
+                            "id",
+                            "service_request_id",
+                            "status",
+                            "service_name",
+                            "address_string",
+                            "requested_datetime",
+                            "expected_datetime",
+                        )
+                        if k in raw_details
+                    }
+                if screenshot_path:
+                    result["screenshot"] = screenshot_path
+
+                log(f"      Success! Confirmation ID: {sr_number}")
+                return result
+
+            finally:
+                context.close()
+                browser.close()
+
+
+def submit_missed_pickup_report_direct(
+    address: str,
+    description: str | None = None,
+    photo_paths: list[str] | None = None,
+    pickup_type: str = "Refuse",
+    pickup_day: str | None = None,
+    container_types: list[str] | str | None = None,
+    bins_over_35_gal: str = "No",
+    bulk_on_pickup_day: str = "Yes",
+    bulk_item_count: str = "1",
+    bulk_description: str | None = None,
+    yard_special_pickup: str = "No",
+    yard_bagged_or_bundled: str = "Yes",
+    yard_bag_count: str = "1",
+    additional_info: str | None = None,
+    location_details: str | None = None,
+    first_name: str | None = None,
+    last_name: str | None = None,
+    email: str | None = None,
+    phone: str | None = None,
+    dry_run: bool = False,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    def log(msg: str) -> None:
+        if verbose:
+            print(msg, file=sys.stderr)
+
+    validated_photos: list[Path] = []
+    if photo_paths:
+        for p in photo_paths:
+            path_obj = Path(p).expanduser().resolve()
+            if not path_obj.is_file():
+                raise FileNotFoundError(f"Photo file not found: {p}")
+            validated_photos.append(path_obj)
+
+    effective_bulk_desc = bulk_description or description
+    effective_additional_info = additional_info
+    if not effective_additional_info and description and pickup_type.strip().lower() != "bulk":
+        effective_additional_info = description
+
+    has_any_contact = any([first_name, last_name, email, phone])
+    effective_last_name = last_name or ("Resident" if has_any_contact else None)
+    clean_phone = normalize_phone_digits(phone) if phone else None
+    direct_contact: dict[str, str] = {}
+    if first_name:
+        direct_contact["first_name"] = first_name
+    if effective_last_name:
+        direct_contact["last_name"] = effective_last_name
+    if email:
+        direct_contact["email"] = email
+    if clean_phone:
+        direct_contact["phone"] = format_phone_for_311(clean_phone)
+
+    with _SUBMIT_LOCK:
+        client = Pgh311DirectClient()
+        log("[1/5] Bootstrapping PGH 311 direct session...")
+        client.bootstrap()
+
+        log("[2/5] Loading Missed Pick Up service configuration...")
+        service_config = client.get_service_type(MISSED_PICKUP_SERVICE_CODE)
+        pgh_settings = client.get_311_settings()
+        origin_ip = client.get_origin_ip(pgh_settings)
+        service_attributes = service_config.get("attributes") or []
+
+        attributes, resolved_meta = _build_missed_pickup_attributes(
+            pickup_type=pickup_type,
+            pickup_day=pickup_day,
+            container_types=container_types,
+            bins_over_35_gal=bins_over_35_gal,
+            bulk_on_pickup_day=bulk_on_pickup_day,
+            bulk_item_count=bulk_item_count,
+            bulk_description=effective_bulk_desc,
+            yard_special_pickup=yard_special_pickup,
+            yard_bagged_or_bundled=yard_bagged_or_bundled,
+            yard_bag_count=yard_bag_count,
+            service_attributes=service_attributes,
+        )
+
+        log(f"[3/5] Resolving Pittsburgh address '{address}'...")
+        address_records = client.fetch_addresses(address)
+        if not address_records:
+            raise RuntimeError(f"No matching Pittsburgh address found for '{address}'.")
+        address_candidates = [r for r in address_records if r.get("address")]
+        suggestions_text = [str(r["address"]).strip() for r in address_candidates]
+        if not suggestions_text:
+            raise RuntimeError(f"No matching Pittsburgh address found for '{address}'.")
+        chosen_idx = choose_best_address_suggestion(suggestions_text, address)
+        address_record = address_candidates[chosen_idx]
+        chosen_address = str(address_record["address"])
+        log(f"      Matched address: {chosen_address}")
+        geolayers = client.get_geolayers(address_record)
+
+        media_urls: list[str] = []
+        if validated_photos:
+            log(f"[4/5] Uploading {len(validated_photos)} attachment(s)...")
+            upload_data = client.get_file_upload_data()
+            upload_settings = (upload_data.get("custom_metadata") or {}).get(
+                "FileLInk__Filelink_Setting__mdt", []
+            )
+            portal_limit_text = _metadata_value(
+                upload_settings, "Citizen_Portal_Max_File_Upload_Number"
+            )
+            try:
+                portal_limit = int(portal_limit_text) if portal_limit_text else 6
+            except ValueError:
+                portal_limit = 6
+            if len(validated_photos) > portal_limit:
+                raise ValueError(
+                    f"PGH 311 allows at most {portal_limit} attachments via the citizen portal."
+                )
+            for photo in validated_photos:
+                media_urls.append(client.upload_photo(photo, upload_data))
+            log("      Upload complete.")
+        else:
+            log("[4/5] No attachments to upload.")
+
+        state = _build_direct_service_request_state(
+            MISSED_PICKUP_SERVICE_CODE,
+            address_record,
+            attributes,
+            media_urls,
+            effective_additional_info,
+            location_details,
+            direct_contact,
+            origin_ip,
+        )
+        summary_desc = (
+            effective_additional_info
+            or resolved_meta.get("bulk_description")
+            or f"Missed {resolved_meta['pickup_type']} pickup"
+        )
+        result: dict[str, Any] = {
+            "status": "dry_run" if dry_run else "submitting",
+            "mode": "direct",
+            "service": SERVICE_MISSED_PICKUP,
+            "service_code": MISSED_PICKUP_SERVICE_CODE,
+            "matched_address": chosen_address,
+            "description": summary_desc,
+            **resolved_meta,
+            "photos_uploaded": [p.name for p in validated_photos],
+            "contact": {
+                "first_name": first_name,
+                "last_name": effective_last_name,
+                "email": email,
+                "phone": clean_phone,
+            }
+            if has_any_contact
+            else None,
+            "request_payload": state,
+        }
+        if isinstance(geolayers, list) and geolayers:
+            result["geo_layers"] = {
+                str(layer.get("layerName")): layer.get("value")
+                for layer in geolayers
+                if isinstance(layer, dict) and layer.get("layerName")
+            }
+
+        if dry_run:
+            log("[5/5] Dry-run enabled: request built and validated without submitting.")
+            return result
+
+        log("[5/5] Submitting service request...")
+        created = client.create_service_request(state)
+        if not created or not isinstance(created[0], dict) or not created[0].get("id"):
+            raise RuntimeError(f"Service request submission failed on server: {created}")
+        confirmation = created[0]
+        result.update(
+            {
+                "status": "submitted",
+                "service_request_id": confirmation.get("service_request_id"),
+                "expected_resolution_date": confirmation.get("expected_datetime"),
+                "confirmation_text": json.dumps(confirmation, indent=2),
+                "case_details": {
+                    k: confirmation.get(k)
+                    for k in (
+                        "id",
+                        "service_request_id",
+                        "status",
+                        "service_name",
+                        "address_string",
+                        "requested_datetime",
+                        "expected_datetime",
+                    )
+                    if k in confirmation
+                },
+            }
+        )
+        log(f"      Success! Confirmation ID: {result['service_request_id']}")
+        return result
+
+
+def submit_missed_pickup_report(
+    address: str,
+    description: str | None = None,
+    photo_paths: list[str] | None = None,
+    pickup_type: str = "Refuse",
+    pickup_day: str | None = None,
+    container_types: list[str] | str | None = None,
+    bins_over_35_gal: str = "No",
+    bulk_on_pickup_day: str = "Yes",
+    bulk_item_count: str = "1",
+    bulk_description: str | None = None,
+    yard_special_pickup: str = "No",
+    yard_bagged_or_bundled: str = "Yes",
+    yard_bag_count: str = "1",
+    additional_info: str | None = None,
+    location_details: str | None = None,
+    first_name: str | None = None,
+    last_name: str | None = None,
+    email: str | None = None,
+    phone: str | None = None,
+    headless: bool = True,
+    dry_run: bool = False,
+    screenshot_path: str | None = None,
+    browser_executable: str | None = None,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    def log(msg: str) -> None:
+        if verbose:
+            print(msg, file=sys.stderr)
+
+    validated_photos: list[str] = []
+    if photo_paths:
+        for p in photo_paths:
+            path_obj = Path(p).expanduser().resolve()
+            if not path_obj.is_file():
+                raise FileNotFoundError(f"Photo file not found: {p}")
+            validated_photos.append(str(path_obj))
+
+    effective_bulk_desc = bulk_description or description
+    effective_additional_info = additional_info
+    if not effective_additional_info and description and pickup_type.strip().lower() != "bulk":
+        effective_additional_info = description
+
+    attributes, resolved_meta = _build_missed_pickup_attributes(
+        pickup_type=pickup_type,
+        pickup_day=pickup_day,
+        container_types=container_types,
+        bins_over_35_gal=bins_over_35_gal,
+        bulk_on_pickup_day=bulk_on_pickup_day,
+        bulk_item_count=bulk_item_count,
+        bulk_description=effective_bulk_desc,
+        yard_special_pickup=yard_special_pickup,
+        yard_bagged_or_bundled=yard_bagged_or_bundled,
+        yard_bag_count=yard_bag_count,
+    )
+
+    has_any_contact = any([first_name, last_name, email, phone])
+    effective_last_name = last_name or ("Resident" if has_any_contact else None)
+    clean_phone = normalize_phone_digits(phone) if phone else None
+    exec_path = find_browser_executable(browser_executable)
+
+    with _SUBMIT_LOCK:
+        with sync_playwright() as pw:
+            launch_kwargs: dict[str, Any] = {"headless": headless}
+            if exec_path:
+                launch_kwargs["executable_path"] = exec_path
+
+            browser = pw.chromium.launch(**launch_kwargs)
+            context = browser.new_context(viewport={"width": 1280, "height": 900})
+            page = context.new_page()
+
+            try:
+                log(f"[1/6] Loading PGH 311 portal ({SITE_URL})...")
+                page.goto(SITE_URL, wait_until="networkidle", timeout=45000)
+
+                missed_btn = page.get_by_text("Missed Pick Up", exact=True).first
+                if not missed_btn.is_visible():
+                    search_svc = page.locator(
+                        'input[placeholder*="Search"], input[placeholder*="search"]'
+                    ).first
+                    if search_svc.is_visible():
+                        search_svc.fill("Missed Pick Up")
+                missed_btn.wait_for(state="visible", timeout=20000)
+                missed_btn.click()
+
+                req_service_btn = page.get_by_text("Request This Service", exact=True).first
+                req_service_btn.wait_for(state="visible", timeout=15000)
+                req_service_btn.click()
+
+                # Step 1 of 5: File Upload
+                log("[2/6] Step 1 of 5: Attachments...")
+                continue_btn = page.locator("button.Continue").first
+                continue_btn.wait_for(state="visible", timeout=15000)
+                wait_for_spinners_hidden(page)
+
+                if validated_photos:
+                    log(f"      Uploading {len(validated_photos)} file(s)...")
+                    page.locator('input[type="file"][name="filename"][accept*="."]').first.wait_for(
+                        state="attached", timeout=15000
+                    )
+                    with page.expect_file_chooser(timeout=10000) as fc_info:
+                        page.locator(".inner-dotrd-area").first.click()
+                    fc_info.value.set_files(validated_photos)
+
+                    page.locator("c-web-file-upload-preview-new .attached").first.wait_for(
+                        state="visible", timeout=30000
+                    )
+                    wait_for_spinners_hidden(page)
+                    log("      Upload complete.")
+
+                continue_btn.click()
+
+                try:
+                    loc_popup_cancel = page.locator(
+                        "c-web-location-suggestion-popup img.file-error-popup-btn"
+                    ).first
+                    if loc_popup_cancel.is_visible(timeout=1500):
+                        log("      Dismissing photo EXIF location suggestion popup...")
+                        loc_popup_cancel.click()
+                except PlaywrightTimeoutError:
+                    pass
+
+                # Step 2 of 5: Location
+                log(f"[3/6] Step 2 of 5: Selecting location for '{address}'...")
+                search_input = page.get_by_placeholder("Search", exact=True).first
+                search_input.wait_for(state="visible", timeout=20000)
+
+                map_spinner = page.locator("c-esri-map c-web-spinner div.centred-overlay").first
+                try:
+                    map_spinner.wait_for(state="visible", timeout=3000)
+                except PlaywrightTimeoutError:
+                    pass
+                map_spinner.wait_for(state="hidden", timeout=25000)
+                wait_for_spinners_hidden(page, timeout=15000)
+
+                search_input.fill(address)
+
+                suggestion_items = page.locator("li.loc-set")
+                try:
+                    suggestion_items.first.wait_for(state="visible", timeout=15000)
+                except PlaywrightTimeoutError:
+                    raise RuntimeError(
+                        f"No matching Pittsburgh address suggestions found for '{address}'."
+                    )
+
+                suggestions_text = [
+                    t.strip() for t in suggestion_items.all_inner_texts() if t.strip()
+                ]
+                if not suggestions_text:
+                    raise RuntimeError(
+                        f"No matching Pittsburgh address suggestions found for '{address}'."
+                    )
+
+                chosen_idx = choose_best_address_suggestion(suggestions_text, address)
+                chosen_address = suggestions_text[chosen_idx]
+                log(f"      Matched address: {chosen_address}")
+                suggestion_items.nth(chosen_idx).click()
+
+                enabled_continue = page.locator(
+                    "button.Continue:not([disabled]):not(.disabled-btn)"
+                ).first
+                enabled_continue.wait_for(state="visible", timeout=15000)
+
+                if location_details:
+                    add_loc_inp = page.locator("input.ladd-info").first
+                    if add_loc_inp.is_visible():
+                        add_loc_inp.fill(location_details)
+                        add_loc_inp.blur()
+
+                enabled_continue.click()
+
+                # Step 3 of 5: Details
+                log("[4/6] Step 3 of 5: Filling missed pick up details...")
+                page.locator('div[data-code="01PL-MISSPUTYPE"]').first.wait_for(
+                    state="visible", timeout=15000
+                )
+                wait_for_spinners_hidden(page)
+
+                resolved_type = resolved_meta["pickup_type"]
+                select_radio_question(page, "01PL-MISSPUTYPE", resolved_type)
+
+                if resolved_type == "Refuse":
+                    select_dropdown_question(page, "01PL-REFPICKDAY", attributes["01PL-REFPICKDAY"])
+                    select_multivalue_question(page, "01PL-REFBINBAG", attributes["01PL-REFBINBAG"])
+                    select_radio_question(page, "01PL-REFBINSIZE", attributes["01PL-REFBINSIZE"])
+                elif resolved_type == "Recycling":
+                    select_dropdown_question(page, "01PL-RECPICKDAY", attributes["01PL-RECPICKDAY"])
+                    select_multivalue_question(page, "01PL-RECBINBAG", attributes["01PL-RECBINBAG"])
+                    select_radio_question(page, "01PL-RECBINSIZE", attributes["01PL-RECBINSIZE"])
+                elif resolved_type == "Bulk":
+                    select_radio_question(page, "01PL-BULPICKDAY", attributes["01PL-BULPICKDAY"])
+                    select_radio_question(page, "01PL-BULITEMCNT", attributes["01PL-BULITEMCNT"])
+                    fill_text_question(page, "01TX-BULKDESCRP", attributes["01TX-BULKDESCRP"])
+                elif resolved_type == "Yard Debris/Grass/Leaves":
+                    select_radio_question(page, "01PL-YRDSPRFALL", attributes["01PL-YRDSPRFALL"])
+                    select_dropdown_question(page, "01PL-YRDPICKDAY", attributes["01PL-YRDPICKDAY"])
+                    select_radio_question(page, "01PL-YRDBAGBUN", attributes["01PL-YRDBAGBUN"])
+                    fill_text_question(page, "01TX-YRDBAGCNT", attributes["01TX-YRDBAGCNT"])
+
+                if effective_additional_info:
+                    add_info_ta = page.locator(
+                        'div[data-name="add-info"] textarea[placeholder="Additional Information"]'
+                    ).first
+                    add_info_ta.fill(effective_additional_info)
+                    add_info_ta.blur()
+
+                enabled_continue.wait_for(state="visible", timeout=10000)
+                enabled_continue.click()
+
+                # Step 4 of 5: Contact
+                page.get_by_text("How can we reach you?", exact=True).first.wait_for(
+                    state="visible", timeout=15000
+                )
+                wait_for_spinners_hidden(page)
+
+                if has_any_contact:
+                    log("[5/6] Step 4 of 5: Filling contact information...")
+                    if first_name:
+                        fn_inp = page.locator("c-web-primary-contact-new .firstNameClass input").first
+                        fn_inp.fill(first_name)
+                        fn_inp.blur()
+                    if effective_last_name:
+                        ln_inp = page.locator("c-web-primary-contact-new .lastNameClass input").first
+                        ln_inp.fill(effective_last_name)
+                        ln_inp.blur()
+                    if email:
+                        em_inp = page.locator("c-web-primary-contact-new .emailClass input").first
+                        em_inp.fill(email)
+                        em_inp.blur()
+                    if clean_phone:
+                        ph_inp = page.locator("c-web-primary-contact-new .phoneClass input").first
+                        ph_inp.fill(clean_phone)
+                        ph_inp.blur()
+                else:
+                    log("[5/6] Step 4 of 5: Leaving contact information blank...")
+
+                enabled_continue.wait_for(state="visible", timeout=10000)
+                enabled_continue.click()
+
+                # Step 5 of 5: Review
+                log("[6/6] Step 5 of 5: Review...")
+                submit_btn = page.get_by_role("button", name="Submit Request").first
+                submit_btn.wait_for(state="visible", timeout=15000)
+                wait_for_spinners_hidden(page)
+
+                summary_desc = (
+                    effective_additional_info
+                    or resolved_meta.get("bulk_description")
+                    or f"Missed {resolved_meta['pickup_type']} pickup"
+                )
+                result: dict[str, Any] = {
+                    "status": "dry_run" if dry_run else "submitting",
+                    "mode": "browser",
+                    "service": SERVICE_MISSED_PICKUP,
+                    "service_code": MISSED_PICKUP_SERVICE_CODE,
+                    "matched_address": chosen_address,
+                    "description": summary_desc,
+                    **resolved_meta,
                     "photos_uploaded": [os.path.basename(p) for p in validated_photos],
                     "contact": {
                         "first_name": first_name,
@@ -1086,7 +1826,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>PGH 311 Illegal Parking Reporter</title>
+<title>PGH 311 One-Click Reporter</title>
 <style>
   :root {
     --bg: #0f172a;
@@ -1327,6 +2067,42 @@ WEB_UI_HTML = """<!DOCTYPE html>
     min-height: 68px;
     resize: vertical;
   }
+  .card-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .service-tag {
+    font-size: 0.72rem;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: #334155;
+    color: #e2e8f0;
+  }
+  .service-tag.missed-pickup {
+    background: #14532d;
+    color: #86efac;
+  }
+  .checkbox-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 8px 10px;
+    background: #0f172a;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .checkbox-row label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.88rem;
+    color: var(--text);
+    cursor: pointer;
+  }
+  .hidden { display: none !important; }
   .spinner {
     display: inline-block;
     width: 14px;
@@ -1341,7 +2117,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
 </head>
 <body>
   <header>
-    <h1><span class="badge">PGH 311</span> Illegal Parking One-Click Reporter</h1>
+    <h1><span class="badge">PGH 311</span> One-Click Reporter</h1>
   </header>
 
   <div class="controls-bar">
@@ -1402,11 +2178,18 @@ WEB_UI_HTML = """<!DOCTYPE html>
   </div>
 
   <div class="panel-form">
-    <h2 style="margin-bottom:14px;">Save New / Update Recurring Spot Preset</h2>
+    <h2 style="margin-bottom:14px;">Save New / Update Report Preset</h2>
     <form id="presetForm">
       <div class="form-grid">
         <div class="field">
-          <label for="pKey">Preset ID (short slug, e.g. penn-bikelane)*</label>
+          <label for="pService">Service Type*</label>
+          <select id="pService">
+            <option value="parking">Illegal Parking</option>
+            <option value="missed-pickup">Missed Trash / Recycling Pick Up</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="pKey">Preset ID (short slug, e.g. home-trash)*</label>
           <input id="pKey" required placeholder="penn-bikelane" />
         </div>
         <div class="field">
@@ -1418,28 +2201,128 @@ WEB_UI_HTML = """<!DOCTYPE html>
           <input id="pAddress" required placeholder="900 Penn Ave" />
         </div>
       </div>
-      <div class="field" style="margin-bottom:14px;">
-        <label for="pDesc">Issue Description*</label>
-        <textarea id="pDesc" required placeholder="Vehicles parked in the bike lane blocking traffic."></textarea>
+
+      <div id="parkingFields">
+        <div class="field" style="margin-bottom:14px;">
+          <label for="pDesc">Issue Description*</label>
+          <textarea id="pDesc" placeholder="Vehicles parked in the bike lane blocking traffic."></textarea>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="pVehicle">Vehicle Description (optional, default N/A)</label>
+            <input id="pVehicle" placeholder="N/A" />
+          </div>
+          <div class="field">
+            <label for="pPlate">License Plate (optional)</label>
+            <input id="pPlate" placeholder="Leave blank if unsure" />
+          </div>
+          <div class="field">
+            <label for="pDay">Day of Week (default: current report day)</label>
+            <input id="pDay" placeholder="Current report day" />
+          </div>
+          <div class="field">
+            <label for="pTime">Time of Day (default: current report time)</label>
+            <input id="pTime" placeholder="Current report time" />
+          </div>
+        </div>
       </div>
-      <div class="form-grid">
-        <div class="field">
-          <label for="pVehicle">Vehicle Description (optional, default N/A)</label>
-          <input id="pVehicle" placeholder="N/A" />
+
+      <div id="missedPickupFields" class="hidden">
+        <div class="form-grid">
+          <div class="field">
+            <label for="mPickupType">Missed Pick Up Type*</label>
+            <select id="mPickupType">
+              <option value="Refuse">Refuse (Trash)</option>
+              <option value="Recycling">Recycling</option>
+              <option value="Bulk">Bulk Items</option>
+              <option value="Yard Debris/Grass/Leaves">Yard Debris/Grass/Leaves</option>
+            </select>
+          </div>
+          <div class="field" id="mPickupDayWrap">
+            <label for="mPickupDay">Usual Pick Up Day (blank = today if Mon-Fri)</label>
+            <select id="mPickupDay">
+              <option value="">Auto (current Pittsburgh weekday)</option>
+              <option value="Monday">Monday</option>
+              <option value="Tuesday">Tuesday</option>
+              <option value="Wednesday">Wednesday</option>
+              <option value="Thursday">Thursday</option>
+              <option value="Friday">Friday</option>
+              <option value="Not Sure">Not Sure</option>
+            </select>
+          </div>
+          <div class="field" id="mBinsOver35Wrap">
+            <label for="mBinsOver35">Bins Larger Than 35 Gallons?</label>
+            <select id="mBinsOver35">
+              <option value="No">No</option>
+              <option value="Yes">Yes</option>
+              <option value="Unsure">Unsure</option>
+            </select>
+          </div>
         </div>
-        <div class="field">
-          <label for="pPlate">License Plate (optional)</label>
-          <input id="pPlate" placeholder="Leave blank if unsure" />
+
+        <div class="field" id="mContainersWrap" style="margin-bottom:14px;">
+          <label>Placed Out In (select at least one)*</label>
+          <div class="checkbox-row">
+            <label><input type="checkbox" class="mContainer" value="Bins" checked /> Bins</label>
+            <label><input type="checkbox" class="mContainer" value="Bags" /> Bags</label>
+            <label><input type="checkbox" class="mContainer" value="Loose" /> Loose</label>
+          </div>
         </div>
-        <div class="field">
-          <label for="pDay">Day of Week (default N/A)</label>
-          <input id="pDay" placeholder="N/A" />
+
+        <div id="mBulkWrap" class="hidden">
+          <div class="form-grid">
+            <div class="field">
+              <label for="mBulkOnDay">Placed Out on Usual Pick Up Day?</label>
+              <select id="mBulkOnDay">
+                <option value="Yes">Yes</option>
+                <option value="No">No</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="mBulkCount">Number of Bulk Items</label>
+              <select id="mBulkCount">
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="More than 2">More than 2</option>
+              </select>
+            </div>
+          </div>
+          <div class="field" style="margin-bottom:14px;">
+            <label for="mBulkDesc">Bulk Items Description*</label>
+            <input id="mBulkDesc" placeholder="e.g. Old mattress and chair at curb" />
+          </div>
         </div>
-        <div class="field">
-          <label for="pTime">Time of Day (default N/A)</label>
-          <input id="pTime" placeholder="N/A" />
+
+        <div id="mYardWrap" class="hidden">
+          <div class="form-grid">
+            <div class="field">
+              <label for="mYardSpecial">Part of Spring/Fall Special Yard Debris Pick Up?</label>
+              <select id="mYardSpecial">
+                <option value="No">No</option>
+                <option value="Yes - Spring">Yes - Spring</option>
+                <option value="Yes - Fall">Yes - Fall</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="mYardBagged">Bagged or Bundled?</label>
+              <select id="mYardBagged">
+                <option value="Yes">Yes</option>
+                <option value="No">No</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="mYardCount">How Many Bags/Bundles?</label>
+              <input id="mYardCount" value="1" placeholder="1" />
+            </div>
+          </div>
+        </div>
+
+        <div class="field" style="margin-bottom:14px;">
+          <label for="mAdditionalInfo">Additional Information (optional)</label>
+          <textarea id="mAdditionalInfo" placeholder="Optional details, e.g. placed at alley curb before 6am"></textarea>
         </div>
       </div>
+
       <div style="display:flex;gap:10px;">
         <button type="submit" class="btn-primary" style="flex:0 0 auto;padding:10px 20px;">Save Preset</button>
         <button type="button" id="submitAdhocBtn" class="btn-secondary">Submit Once Without Saving</button>
@@ -1504,6 +2387,97 @@ async function loadState() {
   renderPresets();
 }
 
+const pServiceEl = document.getElementById('pService');
+const mPickupTypeEl = document.getElementById('mPickupType');
+
+function updateFormVisibility() {
+  const svc = pServiceEl.value;
+  document.getElementById('parkingFields').classList.toggle('hidden', svc !== 'parking');
+  document.getElementById('missedPickupFields').classList.toggle('hidden', svc !== 'missed-pickup');
+  const ptype = mPickupTypeEl.value;
+  const isRefuseOrRec = ptype === 'Refuse' || ptype === 'Recycling';
+  const isBulk = ptype === 'Bulk';
+  const isYard = ptype === 'Yard Debris/Grass/Leaves';
+  document.getElementById('mPickupDayWrap').classList.toggle('hidden', isBulk);
+  document.getElementById('mBinsOver35Wrap').classList.toggle('hidden', !isRefuseOrRec);
+  document.getElementById('mContainersWrap').classList.toggle('hidden', !isRefuseOrRec);
+  document.getElementById('mBulkWrap').classList.toggle('hidden', !isBulk);
+  document.getElementById('mYardWrap').classList.toggle('hidden', !isYard);
+}
+
+pServiceEl.addEventListener('change', updateFormVisibility);
+mPickupTypeEl.addEventListener('change', updateFormVisibility);
+
+function getSelectedContainers() {
+  return Array.from(document.querySelectorAll('.mContainer:checked')).map(cb => cb.value);
+}
+
+function setSelectedContainers(values) {
+  const set = new Set(Array.isArray(values) && values.length ? values : ['Bins']);
+  document.querySelectorAll('.mContainer').forEach(cb => {
+    cb.checked = set.has(cb.value);
+  });
+}
+
+function buildFormPayload(includeKey) {
+  const service = pServiceEl.value;
+  const address = document.getElementById('pAddress').value.trim();
+  const base = { service, address };
+  if (includeKey) {
+    const key = document.getElementById('pKey').value.trim();
+    base.key = key;
+    base.label = document.getElementById('pLabel').value.trim() || key;
+  }
+  if (service === 'missed-pickup') {
+    const pickup_type = mPickupTypeEl.value;
+    const containers = getSelectedContainers();
+    return {
+      ...base,
+      pickup_type,
+      pickup_day: document.getElementById('mPickupDay').value || null,
+      container_types: containers.length ? containers : ['Bins'],
+      bins_over_35_gal: document.getElementById('mBinsOver35').value,
+      bulk_on_pickup_day: document.getElementById('mBulkOnDay').value,
+      bulk_item_count: document.getElementById('mBulkCount').value,
+      bulk_description: document.getElementById('mBulkDesc').value.trim() || null,
+      yard_special_pickup: document.getElementById('mYardSpecial').value,
+      yard_bagged_or_bundled: document.getElementById('mYardBagged').value,
+      yard_bag_count: document.getElementById('mYardCount').value.trim() || '1',
+      additional_info: document.getElementById('mAdditionalInfo').value.trim() || null,
+      description: document.getElementById('mAdditionalInfo').value.trim() || document.getElementById('mBulkDesc').value.trim() || null,
+    };
+  }
+  return {
+    ...base,
+    description: document.getElementById('pDesc').value.trim(),
+    vehicle: document.getElementById('pVehicle').value.trim() || 'N/A',
+    plate: document.getElementById('pPlate').value.trim() || null,
+    day: document.getElementById('pDay').value.trim() || 'N/A',
+    time: document.getElementById('pTime').value.trim() || 'N/A',
+  };
+}
+
+function formatPresetSummary(p) {
+  if ((p.service || 'parking') === 'missed-pickup') {
+    const ptype = p.pickup_type || 'Refuse';
+    const parts = [ptype];
+    if (ptype === 'Refuse' || ptype === 'Recycling') {
+      parts.push(`Day: ${p.pickup_day || 'Auto'}`);
+      parts.push((p.container_types || ['Bins']).join(' + '));
+      parts.push(`>35 gal: ${p.bins_over_35_gal || 'No'}`);
+    } else if (ptype === 'Bulk') {
+      parts.push(`Items: ${p.bulk_item_count || '1'}`);
+      if (p.bulk_description || p.description) parts.push(p.bulk_description || p.description);
+    } else if (ptype === 'Yard Debris/Grass/Leaves') {
+      parts.push(`Day: ${p.pickup_day || 'Auto'}`);
+      parts.push(`Bags: ${p.yard_bag_count || '1'}`);
+    }
+    if (p.additional_info) parts.push(p.additional_info);
+    return parts.join(' · ');
+  }
+  return p.description || '';
+}
+
 function renderPresets() {
   const grid = document.getElementById('presetsGrid');
   grid.innerHTML = '';
@@ -1514,12 +2488,16 @@ function renderPresets() {
   }
   for (const key of keys) {
     const p = presets[key];
+    const svc = p.service || 'parking';
     const card = document.createElement('div');
     card.className = 'card';
     card.innerHTML = `
       <div class="card-header">
         <h3 class="card-title"></h3>
-        <span class="card-key"></span>
+        <div class="card-badges">
+          <span class="service-tag"></span>
+          <span class="card-key"></span>
+        </div>
       </div>
       <div class="card-address"></div>
       <div class="card-desc"></div>
@@ -1530,20 +2508,43 @@ function renderPresets() {
       </div>
     `;
     card.querySelector('.card-title').textContent = p.label || key;
+    const tag = card.querySelector('.service-tag');
+    if (svc === 'missed-pickup') {
+      tag.textContent = `Missed ${p.pickup_type || 'Refuse'}`;
+      tag.classList.add('missed-pickup');
+    } else {
+      tag.textContent = 'Illegal Parking';
+    }
     card.querySelector('.card-key').textContent = key;
     card.querySelector('.card-address').textContent = p.address;
-    card.querySelector('.card-desc').textContent = p.description;
+    card.querySelector('.card-desc').textContent = formatPresetSummary(p);
 
     card.querySelector('.report-btn').addEventListener('click', () => triggerReport({ preset: key }));
     card.querySelector('.edit-btn').addEventListener('click', () => {
+      pServiceEl.value = svc;
       document.getElementById('pKey').value = key;
       document.getElementById('pLabel').value = p.label || key;
       document.getElementById('pAddress').value = p.address || '';
-      document.getElementById('pDesc').value = p.description || '';
-      document.getElementById('pVehicle').value = p.vehicle && p.vehicle !== 'N/A' ? p.vehicle : '';
-      document.getElementById('pPlate').value = p.plate || '';
-      document.getElementById('pDay').value = p.day && p.day !== 'N/A' ? p.day : '';
-      document.getElementById('pTime').value = p.time && p.time !== 'N/A' ? p.time : '';
+      if (svc === 'missed-pickup') {
+        mPickupTypeEl.value = p.pickup_type || 'Refuse';
+        document.getElementById('mPickupDay').value = p.pickup_day || '';
+        setSelectedContainers(p.container_types);
+        document.getElementById('mBinsOver35').value = p.bins_over_35_gal || 'No';
+        document.getElementById('mBulkOnDay').value = p.bulk_on_pickup_day || 'Yes';
+        document.getElementById('mBulkCount').value = p.bulk_item_count || '1';
+        document.getElementById('mBulkDesc').value = p.bulk_description || p.description || '';
+        document.getElementById('mYardSpecial').value = p.yard_special_pickup || 'No';
+        document.getElementById('mYardBagged').value = p.yard_bagged_or_bundled || 'Yes';
+        document.getElementById('mYardCount').value = p.yard_bag_count || '1';
+        document.getElementById('mAdditionalInfo').value = p.additional_info || '';
+      } else {
+        document.getElementById('pDesc').value = p.description || '';
+        document.getElementById('pVehicle').value = p.vehicle && p.vehicle !== 'N/A' ? p.vehicle : '';
+        document.getElementById('pPlate').value = p.plate || '';
+        document.getElementById('pDay').value = p.day && p.day !== 'N/A' ? p.day : '';
+        document.getElementById('pTime').value = p.time && p.time !== 'N/A' ? p.time : '';
+      }
+      updateFormVisibility();
       document.getElementById('pKey').focus();
     });
     card.querySelector('.delete-btn').addEventListener('click', async () => {
@@ -1636,44 +2637,48 @@ document.getElementById('clearContactBtn').addEventListener('click', async () =>
 
 document.getElementById('presetForm').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const key = document.getElementById('pKey').value.trim();
-  if (!key) return;
-  const payload = {
-    key,
-    label: document.getElementById('pLabel').value.trim() || key,
-    address: document.getElementById('pAddress').value.trim(),
-    description: document.getElementById('pDesc').value.trim(),
-    vehicle: document.getElementById('pVehicle').value.trim() || 'N/A',
-    plate: document.getElementById('pPlate').value.trim() || null,
-    day: document.getElementById('pDay').value.trim() || 'N/A',
-    time: document.getElementById('pTime').value.trim() || 'N/A',
-  };
-  await fetch('/api/presets', {
+  const payload = buildFormPayload(true);
+  if (!payload.key || !payload.address) return;
+  if (payload.service === 'parking' && !payload.description) {
+    alert('Please enter an Issue Description for an Illegal Parking preset.');
+    return;
+  }
+  if (payload.service === 'missed-pickup' && payload.pickup_type === 'Bulk' && !payload.bulk_description) {
+    alert('Please describe the bulk items for a Bulk missed pick up.');
+    return;
+  }
+  const res = await fetch('/api/presets', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
+  const data = await res.json();
+  if (!res.ok || data.status === 'error') {
+    setStatus('error', 'Error Saving Preset', data.error || 'Could not save preset');
+    return;
+  }
   await loadState();
-  setStatus('success', `Saved preset "${payload.label}" (${key})`, `CLI usage: ./report_parking.py --preset ${key}`);
+  setStatus('success', `Saved preset "${payload.label}" (${payload.key})`, `CLI usage: ./report_parking.py --preset ${payload.key}`);
 });
 
 document.getElementById('submitAdhocBtn').addEventListener('click', () => {
-  const address = document.getElementById('pAddress').value.trim();
-  const description = document.getElementById('pDesc').value.trim();
-  if (!address || !description) {
-    alert('Please enter both an Address and Issue Description.');
+  const payload = buildFormPayload(false);
+  if (!payload.address) {
+    alert('Please enter a Pittsburgh Address.');
     return;
   }
-  triggerReport({
-    address,
-    description,
-    vehicle: document.getElementById('pVehicle').value.trim() || 'N/A',
-    plate: document.getElementById('pPlate').value.trim() || null,
-    day: document.getElementById('pDay').value.trim() || 'N/A',
-    time: document.getElementById('pTime').value.trim() || 'N/A',
-  });
+  if (payload.service === 'parking' && !payload.description) {
+    alert('Please enter an Issue Description.');
+    return;
+  }
+  if (payload.service === 'missed-pickup' && payload.pickup_type === 'Bulk' && !payload.bulk_description) {
+    alert('Please describe the bulk items.');
+    return;
+  }
+  triggerReport(payload);
 });
 
+updateFormVisibility();
 loadState();
 </script>
 </body>
@@ -1737,29 +2742,82 @@ def run_web_server(
                 data = self._read_json()
                 key = str(data.get("key", "")).strip()
                 address = str(data.get("address", "")).strip()
-                description = str(data.get("description", "")).strip()
-                if not key or not address or not description:
+                description = str(data.get("description") or "").strip()
+                try:
+                    service = normalize_service(data.get("service"))
+                except ValueError as exc:
                     self._send_json(
-                        {"status": "error", "error": "key, address, and description are required"},
+                        {"status": "error", "error": str(exc)},
+                        status=HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+                if not key or not address or (service == SERVICE_PARKING and not description):
+                    msg = (
+                        "key and address are required"
+                        if service == SERVICE_MISSED_PICKUP
+                        else "key, address, and description are required"
+                    )
+                    self._send_json(
+                        {"status": "error", "error": msg},
                         status=HTTPStatus.BAD_REQUEST,
                     )
                     return
                 full_cfg = load_config(presets_path)
                 presets = full_cfg["presets"]
-                presets[key] = {
-                    "label": str(data.get("label") or key).strip(),
-                    "address": address,
-                    "description": description,
-                    "report_type": data.get("report_type") or "Illegal Parking",
-                    "day": data.get("day") or "N/A",
-                    "time": data.get("time") or "N/A",
-                    "has_plate": "Yes" if data.get("plate") else (data.get("has_plate") or "Unsure"),
-                    "plate": data.get("plate") or None,
-                    "vehicle": data.get("vehicle") or "N/A",
-                    "duration": data.get("duration") or "N/A",
-                    "additional_info": data.get("additional_info") or None,
-                    "location_details": data.get("location_details") or None,
-                }
+                if service == SERVICE_MISSED_PICKUP:
+                    try:
+                        _, resolved_meta = _build_missed_pickup_attributes(
+                            pickup_type=data.get("pickup_type") or "Refuse",
+                            pickup_day=data.get("pickup_day"),
+                            container_types=data.get("container_types"),
+                            bins_over_35_gal=data.get("bins_over_35_gal") or "No",
+                            bulk_on_pickup_day=data.get("bulk_on_pickup_day") or "Yes",
+                            bulk_item_count=data.get("bulk_item_count") or "1",
+                            bulk_description=data.get("bulk_description") or description,
+                            yard_special_pickup=data.get("yard_special_pickup") or "No",
+                            yard_bagged_or_bundled=data.get("yard_bagged_or_bundled") or "Yes",
+                            yard_bag_count=data.get("yard_bag_count") or "1",
+                        )
+                    except ValueError as exc:
+                        self._send_json(
+                            {"status": "error", "error": str(exc)},
+                            status=HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    presets[key] = {
+                        "service": SERVICE_MISSED_PICKUP,
+                        "label": str(data.get("label") or key).strip(),
+                        "address": address,
+                        "description": description or None,
+                        "pickup_type": resolved_meta["pickup_type"],
+                        "pickup_day": data.get("pickup_day") or None,
+                        "container_types": normalize_container_types(data.get("container_types")),
+                        "bins_over_35_gal": data.get("bins_over_35_gal") or "No",
+                        "bulk_on_pickup_day": data.get("bulk_on_pickup_day") or "Yes",
+                        "bulk_item_count": data.get("bulk_item_count") or "1",
+                        "bulk_description": data.get("bulk_description") or None,
+                        "yard_special_pickup": data.get("yard_special_pickup") or "No",
+                        "yard_bagged_or_bundled": data.get("yard_bagged_or_bundled") or "Yes",
+                        "yard_bag_count": str(data.get("yard_bag_count") or "1"),
+                        "additional_info": data.get("additional_info") or None,
+                        "location_details": data.get("location_details") or None,
+                    }
+                else:
+                    presets[key] = {
+                        "service": SERVICE_PARKING,
+                        "label": str(data.get("label") or key).strip(),
+                        "address": address,
+                        "description": description,
+                        "report_type": data.get("report_type") or "Illegal Parking",
+                        "day": data.get("day") or "N/A",
+                        "time": data.get("time") or "N/A",
+                        "has_plate": "Yes" if data.get("plate") else (data.get("has_plate") or "Unsure"),
+                        "plate": data.get("plate") or None,
+                        "vehicle": data.get("vehicle") or "N/A",
+                        "duration": data.get("duration") or "N/A",
+                        "additional_info": data.get("additional_info") or None,
+                        "location_details": data.get("location_details") or None,
+                    }
                 save_presets_config(presets, presets_path)
                 self._send_json({"status": "ok", "presets": presets})
                 return
@@ -1784,6 +2842,7 @@ def run_web_server(
                 temp_photo_path: str | None = None
                 photo_paths: list[str] = []
                 try:
+                    service = normalize_service(cfg.get("service"))
                     photo_obj = data.get("photo")
                     if isinstance(photo_obj, dict) and photo_obj.get("data_base64"):
                         raw_bytes = base64.b64decode(photo_obj["data_base64"])
@@ -1795,19 +2854,7 @@ def run_web_server(
                             f.write(raw_bytes)
                         photo_paths.append(temp_photo_path)
 
-                    report_kwargs = {
-                        "address": cfg["address"],
-                        "description": cfg["description"],
-                        "photo_paths": photo_paths,
-                        "report_type": cfg.get("report_type") or "Illegal Parking",
-                        "day_of_week": cfg.get("day") or "N/A",
-                        "time_of_day": cfg.get("time") or "N/A",
-                        "has_plate": cfg.get("has_plate") or "Unsure",
-                        "plate_number": cfg.get("plate"),
-                        "vehicle_description": cfg.get("vehicle") or "N/A",
-                        "duration": cfg.get("duration") or "N/A",
-                        "additional_info": cfg.get("additional_info"),
-                        "location_details": cfg.get("location_details"),
+                    common_contact = {
                         "first_name": cfg.get("first_name") or contact_cfg.get("first_name"),
                         "last_name": cfg.get("last_name") or contact_cfg.get("last_name"),
                         "email": cfg.get("email") or contact_cfg.get("email"),
@@ -1815,10 +2862,49 @@ def run_web_server(
                         "dry_run": bool(data.get("dry_run", False)),
                         "verbose": True,
                     }
-                    if data.get("use_browser"):
-                        res = submit_parking_report(**report_kwargs, headless=True)
+                    if service == SERVICE_MISSED_PICKUP:
+                        missed_kwargs = {
+                            "address": cfg["address"],
+                            "description": cfg.get("description"),
+                            "photo_paths": photo_paths,
+                            "pickup_type": cfg.get("pickup_type") or "Refuse",
+                            "pickup_day": cfg.get("pickup_day"),
+                            "container_types": cfg.get("container_types"),
+                            "bins_over_35_gal": cfg.get("bins_over_35_gal") or "No",
+                            "bulk_on_pickup_day": cfg.get("bulk_on_pickup_day") or "Yes",
+                            "bulk_item_count": cfg.get("bulk_item_count") or "1",
+                            "bulk_description": cfg.get("bulk_description"),
+                            "yard_special_pickup": cfg.get("yard_special_pickup") or "No",
+                            "yard_bagged_or_bundled": cfg.get("yard_bagged_or_bundled") or "Yes",
+                            "yard_bag_count": str(cfg.get("yard_bag_count") or "1"),
+                            "additional_info": cfg.get("additional_info"),
+                            "location_details": cfg.get("location_details"),
+                            **common_contact,
+                        }
+                        if data.get("use_browser"):
+                            res = submit_missed_pickup_report(**missed_kwargs, headless=True)
+                        else:
+                            res = submit_missed_pickup_report_direct(**missed_kwargs)
                     else:
-                        res = submit_parking_report_direct(**report_kwargs)
+                        report_kwargs = {
+                            "address": cfg["address"],
+                            "description": cfg["description"],
+                            "photo_paths": photo_paths,
+                            "report_type": cfg.get("report_type") or "Illegal Parking",
+                            "day_of_week": cfg.get("day") or "N/A",
+                            "time_of_day": cfg.get("time") or "N/A",
+                            "has_plate": cfg.get("has_plate") or "Unsure",
+                            "plate_number": cfg.get("plate"),
+                            "vehicle_description": cfg.get("vehicle") or "N/A",
+                            "duration": cfg.get("duration") or "N/A",
+                            "additional_info": cfg.get("additional_info"),
+                            "location_details": cfg.get("location_details"),
+                            **common_contact,
+                        }
+                        if data.get("use_browser"):
+                            res = submit_parking_report(**report_kwargs, headless=True)
+                        else:
+                            res = submit_parking_report_direct(**report_kwargs)
                     self._send_json(res)
                 except Exception as exc:
                     self._send_json(
@@ -1864,7 +2950,10 @@ def run_web_server(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Report illegal parking to Pittsburgh 311 (https://pittsburghpa.my.site.com/311/s/)."
+        description=(
+            "Report illegal parking or missed trash/recycling pickups to Pittsburgh 311 "
+            "(https://pittsburghpa.my.site.com/311/s/)."
+        )
     )
     parser.add_argument(
         "address",
@@ -1876,7 +2965,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "description",
         nargs="?",
         default=None,
-        help="Short description of the illegal parking issue.",
+        help="Short description (required for parking and bulk missed pick up; optional additional info for refuse/recycling/yard debris).",
+    )
+    parser.add_argument(
+        "--service",
+        choices=[SERVICE_PARKING, SERVICE_MISSED_PICKUP],
+        default=None,
+        help="PGH 311 service type: 'parking' (default) or 'missed-pickup' (inherited from --preset if set).",
+    )
+    parser.add_argument(
+        "--missed-pickup",
+        "--trash",
+        action="store_true",
+        dest="missed_pickup",
+        help="Shorthand for --service missed-pickup.",
     )
     parser.add_argument(
         "-P",
@@ -1979,12 +3081,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--day",
         default=None,
-        help="Question 3: Day of the week when issue occurs (default: 'N/A').",
+        help="Question 3: Day of the week when issue occurs (blank or 'N/A' uses the current Pittsburgh day).",
     )
     parser.add_argument(
         "--time",
         default=None,
-        help="Question 4: Time of day/night when issue occurs (default: 'N/A').",
+        help="Question 4: Time of day/night when issue occurs (blank or 'N/A' uses the current Pittsburgh time).",
     )
     parser.add_argument(
         "--has-plate",
@@ -2006,6 +3108,65 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--duration",
         default=None,
         help="Question 7: How long the vehicle has been in place (default: 'N/A').",
+    )
+    parser.add_argument(
+        "--pickup-type",
+        choices=list(MISSED_PICKUP_TYPES),
+        default=None,
+        help="Missed Pick Up Q1: Type of missed pick up (default: 'Refuse').",
+    )
+    parser.add_argument(
+        "--pickup-day",
+        choices=list(PICKUP_DAYS),
+        default=None,
+        help="Missed Pick Up: Usual pick up day for this address (default: current Pittsburgh weekday, or 'Not Sure' on weekends).",
+    )
+    parser.add_argument(
+        "--container",
+        action="append",
+        dest="containers",
+        default=None,
+        help="Missed Pick Up (Refuse/Recycling): Placed out in Bins, Bags, and/or Loose (repeatable or comma-separated; default: 'Bins').",
+    )
+    parser.add_argument(
+        "--bins-over-35",
+        choices=list(YES_NO_UNSURE),
+        default=None,
+        help="Missed Pick Up (Refuse/Recycling): Are the bin(s) larger than 35 gallons? (default: 'No').",
+    )
+    parser.add_argument(
+        "--bulk-on-pickup-day",
+        choices=list(YES_NO),
+        default=None,
+        help="Missed Pick Up (Bulk): Placed out on usual scheduled pick up day? (default: 'Yes').",
+    )
+    parser.add_argument(
+        "--bulk-item-count",
+        choices=list(BULK_ITEM_COUNTS),
+        default=None,
+        help="Missed Pick Up (Bulk): Number of bulk items placed out (default: '1').",
+    )
+    parser.add_argument(
+        "--bulk-description",
+        default=None,
+        help="Missed Pick Up (Bulk): Description of the bulk items placed at the curb (defaults to positional description).",
+    )
+    parser.add_argument(
+        "--yard-special",
+        choices=list(YARD_SPECIAL_OPTIONS),
+        default=None,
+        help="Missed Pick Up (Yard Debris): Part of Spring/Fall Special Yard Debris Pick Up? (default: 'No').",
+    )
+    parser.add_argument(
+        "--yard-bagged",
+        choices=list(YES_NO),
+        default=None,
+        help="Missed Pick Up (Yard Debris): Was the debris bagged or bundled? (default: 'Yes').",
+    )
+    parser.add_argument(
+        "--yard-bag-count",
+        default=None,
+        help="Missed Pick Up (Yard Debris): How many bags/bundles? (default: '1').",
     )
     parser.add_argument(
         "--additional-info",
@@ -2110,11 +3271,19 @@ def main(argv: list[str] | None = None) -> int:
             if not presets:
                 print("No presets saved.")
             else:
-                print(f"Saved Spot Presets ({presets_path}):")
+                print(f"Saved Presets ({presets_path}):")
                 for k, v in presets.items():
                     label = v.get("label") or k
-                    print(f"  {k:<18} | {label} — {v.get('address')}")
-                    print(f"  {'':<18}   \"{v.get('description')}\"")
+                    svc = normalize_service(v.get("service"))
+                    if svc == SERVICE_MISSED_PICKUP:
+                        ptype = v.get("pickup_type") or "Refuse"
+                        print(f"  {k:<18} | [missed-pickup: {ptype}] {label} — {v.get('address')}")
+                        extra = v.get("additional_info") or v.get("bulk_description") or v.get("description")
+                        if extra:
+                            print(f"  {'':<18}   \"{extra}\"")
+                    else:
+                        print(f"  {k:<18} | [parking] {label} — {v.get('address')}")
+                        print(f"  {'':<18}   \"{v.get('description')}\"")
         return 0
 
     if args.delete_preset:
@@ -2138,6 +3307,28 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         preset_cfg = presets[args.preset]
 
+    has_missed_flag = any(
+        [
+            args.missed_pickup,
+            args.pickup_type is not None,
+            args.pickup_day is not None,
+            args.containers is not None,
+            args.bins_over_35 is not None,
+            args.bulk_on_pickup_day is not None,
+            args.bulk_item_count is not None,
+            args.bulk_description is not None,
+            args.yard_special is not None,
+            args.yard_bagged is not None,
+            args.yard_bag_count is not None,
+        ]
+    )
+    if args.service:
+        service = normalize_service(args.service)
+    elif has_missed_flag:
+        service = SERVICE_MISSED_PICKUP
+    else:
+        service = normalize_service(preset_cfg.get("service"))
+
     address = args.address or preset_cfg.get("address")
     description = args.description or preset_cfg.get("description")
     report_type = args.report_type or preset_cfg.get("report_type") or "Illegal Parking"
@@ -2147,6 +3338,36 @@ def main(argv: list[str] | None = None) -> int:
     plate = args.plate if args.plate is not None else preset_cfg.get("plate")
     vehicle = args.vehicle or preset_cfg.get("vehicle") or "N/A"
     duration = args.duration or preset_cfg.get("duration") or "N/A"
+
+    pickup_type = args.pickup_type or preset_cfg.get("pickup_type") or "Refuse"
+    pickup_day = args.pickup_day if args.pickup_day is not None else preset_cfg.get("pickup_day")
+    container_types = (
+        args.containers if args.containers is not None else preset_cfg.get("container_types")
+    )
+    bins_over_35_gal = (
+        args.bins_over_35 or preset_cfg.get("bins_over_35_gal") or "No"
+    )
+    bulk_on_pickup_day = (
+        args.bulk_on_pickup_day or preset_cfg.get("bulk_on_pickup_day") or "Yes"
+    )
+    bulk_item_count = (
+        args.bulk_item_count or preset_cfg.get("bulk_item_count") or "1"
+    )
+    bulk_description = (
+        args.bulk_description
+        if args.bulk_description is not None
+        else preset_cfg.get("bulk_description")
+    )
+    yard_special_pickup = (
+        args.yard_special or preset_cfg.get("yard_special_pickup") or "No"
+    )
+    yard_bagged_or_bundled = (
+        args.yard_bagged or preset_cfg.get("yard_bagged_or_bundled") or "Yes"
+    )
+    yard_bag_count = (
+        args.yard_bag_count or preset_cfg.get("yard_bag_count") or "1"
+    )
+
     additional_info = (
         args.additional_info
         if args.additional_info is not None
@@ -2167,68 +3388,150 @@ def main(argv: list[str] | None = None) -> int:
         phone = args.phone or preset_cfg.get("phone") or contact_cfg.get("phone")
 
     if args.save_preset:
-        if not address or not description:
-            print(
-                "Error: Both address and description are required when using --save-preset.",
-                file=sys.stderr,
-            )
-            return 1
-        presets[args.save_preset] = {
-            "label": args.preset_label or preset_cfg.get("label") or args.save_preset,
-            "address": address,
-            "description": description,
-            "report_type": report_type,
-            "day": day,
-            "time": time_of_day,
-            "has_plate": "Yes" if plate else has_plate,
-            "plate": plate,
-            "vehicle": vehicle,
-            "duration": duration,
-            "additional_info": additional_info,
-            "location_details": location_details,
-        }
+        if service == SERVICE_MISSED_PICKUP:
+            if not address:
+                print(
+                    "Error: Address is required when using --save-preset.",
+                    file=sys.stderr,
+                )
+                return 1
+            try:
+                _, resolved_meta = _build_missed_pickup_attributes(
+                    pickup_type=pickup_type,
+                    pickup_day=pickup_day,
+                    container_types=container_types,
+                    bins_over_35_gal=bins_over_35_gal,
+                    bulk_on_pickup_day=bulk_on_pickup_day,
+                    bulk_item_count=bulk_item_count,
+                    bulk_description=bulk_description or description,
+                    yard_special_pickup=yard_special_pickup,
+                    yard_bagged_or_bundled=yard_bagged_or_bundled,
+                    yard_bag_count=yard_bag_count,
+                )
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            presets[args.save_preset] = {
+                "service": SERVICE_MISSED_PICKUP,
+                "label": args.preset_label or preset_cfg.get("label") or args.save_preset,
+                "address": address,
+                "description": description,
+                "pickup_type": resolved_meta["pickup_type"],
+                "pickup_day": pickup_day,
+                "container_types": normalize_container_types(container_types),
+                "bins_over_35_gal": bins_over_35_gal,
+                "bulk_on_pickup_day": bulk_on_pickup_day,
+                "bulk_item_count": bulk_item_count,
+                "bulk_description": bulk_description,
+                "yard_special_pickup": yard_special_pickup,
+                "yard_bagged_or_bundled": yard_bagged_or_bundled,
+                "yard_bag_count": str(yard_bag_count),
+                "additional_info": additional_info,
+                "location_details": location_details,
+            }
+        else:
+            if not address or not description:
+                print(
+                    "Error: Both address and description are required when using --save-preset.",
+                    file=sys.stderr,
+                )
+                return 1
+            presets[args.save_preset] = {
+                "service": SERVICE_PARKING,
+                "label": args.preset_label or preset_cfg.get("label") or args.save_preset,
+                "address": address,
+                "description": description,
+                "report_type": report_type,
+                "day": day,
+                "time": time_of_day,
+                "has_plate": "Yes" if plate else has_plate,
+                "plate": plate,
+                "vehicle": vehicle,
+                "duration": duration,
+                "additional_info": additional_info,
+                "location_details": location_details,
+            }
         save_presets_config(presets, presets_path)
         print(f"Saved preset '{args.save_preset}' to {presets_path}.")
         if not args.preset and not args.dry_run:
             return 0
 
-    if not address or not description:
-        print(
-            "Error: Please provide <address> and <description>, or use --preset <name>, or --serve.",
-            file=sys.stderr,
-        )
-        return 1
-
-    report_kwargs = {
-        "address": address,
-        "description": description,
-        "photo_paths": args.photos,
-        "report_type": report_type,
-        "day_of_week": day,
-        "time_of_day": time_of_day,
-        "has_plate": has_plate,
-        "plate_number": plate,
-        "vehicle_description": vehicle,
-        "duration": duration,
-        "additional_info": additional_info,
-        "location_details": location_details,
-        "first_name": first_name,
-        "last_name": last_name,
-        "email": email,
-        "phone": phone,
-        "dry_run": args.dry_run,
-        "verbose": not args.quiet,
-    }
-    use_browser = args.browser or args.headed or bool(args.screenshot)
-    try:
-        if use_browser:
-            res = submit_parking_report(
-                **report_kwargs,
-                headless=not args.headed,
-                screenshot_path=args.screenshot,
+    if not address or (service == SERVICE_PARKING and not description):
+        if service == SERVICE_MISSED_PICKUP:
+            print(
+                "Error: Please provide <address>, or use --preset <name>, or --serve.",
+                file=sys.stderr,
             )
         else:
-            res = submit_parking_report_direct(**report_kwargs)
+            print(
+                "Error: Please provide <address> and <description>, or use --preset <name>, or --serve.",
+                file=sys.stderr,
+            )
+        return 1
+
+    use_browser = args.browser or args.headed or bool(args.screenshot)
+    try:
+        if service == SERVICE_MISSED_PICKUP:
+            missed_kwargs = {
+                "address": address,
+                "description": description,
+                "photo_paths": args.photos,
+                "pickup_type": pickup_type,
+                "pickup_day": pickup_day,
+                "container_types": container_types,
+                "bins_over_35_gal": bins_over_35_gal,
+                "bulk_on_pickup_day": bulk_on_pickup_day,
+                "bulk_item_count": bulk_item_count,
+                "bulk_description": bulk_description,
+                "yard_special_pickup": yard_special_pickup,
+                "yard_bagged_or_bundled": yard_bagged_or_bundled,
+                "yard_bag_count": str(yard_bag_count),
+                "additional_info": additional_info,
+                "location_details": location_details,
+                "first_name": first_name,
+                "last_name": last_name,
+                "email": email,
+                "phone": phone,
+                "dry_run": args.dry_run,
+                "verbose": not args.quiet,
+            }
+            if use_browser:
+                res = submit_missed_pickup_report(
+                    **missed_kwargs,
+                    headless=not args.headed,
+                    screenshot_path=args.screenshot,
+                )
+            else:
+                res = submit_missed_pickup_report_direct(**missed_kwargs)
+        else:
+            report_kwargs = {
+                "address": address,
+                "description": description,
+                "photo_paths": args.photos,
+                "report_type": report_type,
+                "day_of_week": day,
+                "time_of_day": time_of_day,
+                "has_plate": has_plate,
+                "plate_number": plate,
+                "vehicle_description": vehicle,
+                "duration": duration,
+                "additional_info": additional_info,
+                "location_details": location_details,
+                "first_name": first_name,
+                "last_name": last_name,
+                "email": email,
+                "phone": phone,
+                "dry_run": args.dry_run,
+                "verbose": not args.quiet,
+            }
+            if use_browser:
+                res = submit_parking_report(
+                    **report_kwargs,
+                    headless=not args.headed,
+                    screenshot_path=args.screenshot,
+                )
+            else:
+                res = submit_parking_report_direct(**report_kwargs)
     except Exception as exc:
         if args.json:
             print(json.dumps({"status": "error", "error": str(exc)}, indent=2))

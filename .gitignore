@@ -7,3 +7,7 @@ __pycache__/
 *.jpeg
 .env
 presets.local.json
+.home-trash-scheduler/
+
+# Agent front desk status board
+AGENT_STATUS.md

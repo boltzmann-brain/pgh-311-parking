@@ -1,13 +1,16 @@
 # pgh-311-parking
 
-Tired of filling in the 311 form and clicking through the same steps every time? This tool automates the process with a CLI and local one-click Web UI for reporting illegal parking to [Pittsburgh 311](https://pittsburghpa.my.site.com/311/s/). Designed to allow you to save preset addresses, contact information, and other default values for form fields, so that you can report recurring illegal parking at known locations with one click.
+Tired of filling in the 311 form and clicking through the same steps every time? This tool automates the process with a CLI and local one-click Web UI for reporting **illegal parking** (`ILGLPARK`) and **missed trash/recycling/bulk/yard-debris pickups** (`MSSDPICKUP`) to [Pittsburgh 311](https://pittsburghpa.my.site.com/311/s/). Designed to allow you to save preset addresses, contact information, and other default values for form fields, so that you can submit recurring reports with one click.
 
 ## Features
 
 - **Fast Direct HTTP Mode (default)**: Calls PGH 311's Salesforce Aura / Visualforce backend endpoints directly—no Chrome, ArcGIS map iframe, or map tiles—for reports that usually complete in a few seconds.
-- **One-Click Web UI**: Launch a local web dashboard (`./report_parking.py --serve`) to report recurring illegal parking spots with a single click, optionally attach a photo, and manage saved presets.
+- **Illegal Parking & Missed Pick Up**: Supports both `Illegal Parking` (`ILGLPARK`) and `Missed Pick Up` (`MSSDPICKUP` — Refuse, Recycling, Bulk, and Yard Debris/Grass/Leaves).
+- **One-Click Web UI**: Launch a local web dashboard (`./report_parking.py --serve`) to submit recurring parking or missed-pickup reports with a single click, optionally attach a photo, and manage saved presets.
 - **CLI Presets & Ad-Hoc Reporting**: Submit reports directly from the terminal using saved presets (`--preset`) or an address and short description.
-- **Minimal Input Required**: Only an address and short description are needed. Other mandatory PGH 311 questions (`Illegal Parking` type, `Unsure` for license plate, and `N/A` for day/time/vehicle/duration) are automatically filled with sensible defaults and can be overridden via CLI flags or preset settings. Contact fields are left blank for anonymous submission.
+- **Minimal Input Required**:
+  - *Illegal Parking*: Only an address and short description are needed. Other mandatory questions (`Illegal Parking` type, `Unsure` for license plate, current Pittsburgh day/time, and `N/A` for vehicle/duration) are filled with sensible defaults.
+  - *Missed Pick Up*: Only `--trash` (or `--missed-pickup`) and an address are needed. Defaults to `Refuse`, the current Pittsburgh weekday (`Not Sure` on weekends), `Bins`, and `No` for bins over 35 gallons, all overridable via CLI flags or presets.
 - **Photo Attachments**: Supports uploading one or more photos (`-p / --photo` or via the Web UI) through PGH 311's configured upload endpoint.
 - **Browser Fallback**: `--browser` preserves the original Playwright/Chrome workflow for troubleshooting or future PGH 311 frontend/API changes. `--headed` and `--screenshot` automatically imply browser mode.
 - **Confirmation Extraction**: Returns the PGH 311 service request confirmation number (`26-0011xxxx`) and expected resolution date, with optional JSON output (`--json`).
@@ -58,6 +61,26 @@ Then open **http://127.0.0.1:8311** in your browser:
   --vehicle "Silver sedan"
 ```
 
+**Submit an ad-hoc missed trash / recycling / bulk / yard-debris pickup report:**
+
+```bash
+# Missed refuse/trash (defaults to Refuse, today's Pittsburgh weekday, Bins, <=35 gal)
+./report_parking.py --trash "414 Grant St"
+
+# Missed recycling with multiple containers
+./report_parking.py --missed-pickup "414 Grant St" "Blue bin skipped" \
+  --pickup-type Recycling --pickup-day Tuesday --container Bins,Bags --bins-over-35 No
+
+# Missed bulk item
+./report_parking.py --missed-pickup "414 Grant St" "Old couch at curb" \
+  --pickup-type Bulk --bulk-item-count 1
+
+# Missed yard debris
+./report_parking.py --missed-pickup "414 Grant St" \
+  --pickup-type "Yard Debris/Grass/Leaves" --pickup-day Wednesday \
+  --yard-special "Yes - Fall" --yard-bagged Yes --yard-bag-count 4
+```
+
 **Test without submitting (`--dry-run`) and output JSON (`--json`):**
 
 ```bash
@@ -93,6 +116,23 @@ Spot presets are stored in [`presets.json`](./presets.json), while your personal
 # Delete a spot preset
 ./report_parking.py --delete-preset penn-bikelane
 ```
+
+### Recurring Home-Trash Reports
+
+Use `schedule_home_trash.sh` to run `./report_parking.py --preset home-trash` immediately and then every 24 hours until you cancel it:
+
+```bash
+# Start in the background
+./schedule_home_trash.sh start
+
+# Check whether it is running
+./schedule_home_trash.sh status
+
+# Stop the scheduler and any in-progress report
+./schedule_home_trash.sh cancel
+```
+
+The scheduler keeps running after the terminal closes, but it does not restart automatically after a reboot. Failed report attempts are logged and the scheduler continues to the next 24-hour run. Logs are stored in `.home-trash-scheduler/runner.log` (gitignored). Check that the `home-trash` preset exists with `./report_parking.py --list-presets`.
 
 ## Direct HTTP Mode Notes
 
@@ -130,11 +170,35 @@ options:
   --serve               Start the local one-click Web UI server.
   --port PORT           Port for --serve Web UI (default: 8311).
   --host HOST           Host for --serve Web UI (default: 127.0.0.1).
+  --service {parking,missed-pickup}
+                        PGH 311 service type (default: 'parking').
+  --missed-pickup, --trash
+                        Shorthand for --service missed-pickup.
+  --pickup-type {Refuse,Recycling,Bulk,Yard Debris/Grass/Leaves}
+                        Missed Pick Up: type of missed pickup (default: 'Refuse').
+  --pickup-day {Monday,Tuesday,Wednesday,Thursday,Friday,Not Sure}
+                        Missed Pick Up: usual pickup day (default: current Pittsburgh weekday, or 'Not Sure' on weekends).
+  --container CONTAINERS
+                        Missed Pick Up (Refuse/Recycling): Bins, Bags, or Loose (repeatable or comma-separated; default: 'Bins').
+  --bins-over-35 {Yes,No,Unsure}
+                        Missed Pick Up (Refuse/Recycling): Are your bins larger than 35 gallons? (default: 'No').
+  --bulk-on-pickup-day {Yes,No}
+                        Missed Pick Up (Bulk): Was the bulk item set out on your usual pickup day? (default: 'Yes').
+  --bulk-item-count {1,2,More than 2}
+                        Missed Pick Up (Bulk): Number of bulk items (default: '1').
+  --bulk-description TEXT
+                        Missed Pick Up (Bulk): Description of bulk item(s) (defaults to positional description).
+  --yard-special {Yes - Spring,Yes - Fall,No}
+                        Missed Pick Up (Yard Debris): Part of Spring/Fall special pickup? (default: 'No').
+  --yard-bagged {Yes,No}
+                        Missed Pick Up (Yard Debris): Is yard debris bagged or bundled? (default: 'Yes').
+  --yard-bag-count COUNT
+                        Missed Pick Up (Yard Debris): Number of bags/bundles (default: '1').
   -p, --photo PHOTOS    Optional path to a photo/attachment to upload (can be specified multiple times).
   --report-type {Illegal Parking,Boat or Trailer Parked on Street}
                         Question 1: Type of violation (default: 'Illegal Parking').
-  --day DAY             Question 3: Day of the week when issue occurs (default: 'N/A').
-  --time TIME           Question 4: Time of day/night when issue occurs (default: 'N/A').
+  --day DAY             Question 3: Day of the week when issue occurs (blank or 'N/A' uses the current Pittsburgh day).
+  --time TIME           Question 4: Time of day/night when issue occurs (blank or 'N/A' uses the current Pittsburgh time).
   --has-plate {Yes,No,Unsure}
                         Question 5: Does the vehicle have a license plate? (default: 'Unsure').
   --plate PLATE         License plate number (automatically sets --has-plate to 'Yes').
